@@ -12,8 +12,23 @@
 #include <ctype.h>
 #include <stdint.h>
 
-// typedef enum MessageType { ... } message_type_t;
-// typedef struct __attribute__((packed)) Message { ... } message_t;
+typedef enum MessageType {
+    MSG_LOGIN = 0,
+    MSG_LOGOUT = 1,
+    MSG_MESSAGE_SEND = 2,
+    MSG_MESSAGE_RECV = 10,
+    MSG_DISCONNECT = 12,
+    MSG_SYSTEM = 13
+} message_type_t;
+
+// a total of 1064 bytes to be sent as a message
+typedef struct __attribute__((packed)) Message {
+    uint32_t type;
+    uint32_t timestamp;
+    char username[32];
+    char message[1024];
+} message_t;
+
 typedef struct Settings {
     struct sockaddr_in server;
     bool quiet;
@@ -27,7 +42,44 @@ static char* COLOR_GRAY = "\033[90m";
 static char* COLOR_RESET = "\033[0m";
 static settings_t settings = {0};
 
+void print_help_and_exit() {
+    printf("usage: ./client [-h] [--port PORT] [--ip IP] [--domain DOMAIN] [--quiet]\n\n");
+    printf("mycord client\n\n");
+    printf("options:\n");
+    printf("  --help                show this help message and exit\n");
+    printf("  --port PORT           port to connect to (default: 8080)\n");
+    printf("  --ip IP               IP to connect to (default: \"127.0.0.1\")\n");
+    printf("  --domain DOMAIN       Domain name to connect to (if domain is specified, IP must not be)\n");
+    printf("  --quiet               do not perform alerts or mention highlighting\n\n");
+    printf("examples:\n");
+    printf("  ./client --help (prints the above message)\n");
+    printf("  ./client --port 1738 (connects to a mycord server at 127.0.0.1:1738)\n");
+    printf("  ./client --domain example.com (connects to a mycord server at example.com:8080)\n");
+    exit(0);
+}
+
 int process_args(int argc, char *argv[]) {
+    // default settings
+    int port = 8080; 
+    settings.quiet = false;
+    
+    for (int i = 0; i < argc; i++)
+    {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) print_help_and_exit(); // check for help menu
+        else if (strcmp(argv[i], "--quiet") == 0) settings.quiet = true; 
+        else if (strcmp(argv[i], "--port") == 0) { // checks for the --port command, makes sure port exists
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: missing value for --port\n");
+                return -1;
+            }
+            port = atoi(argv[++i]);
+            if (port <= 0 || port > 65535) {
+                fprintf(stderr, "Error: invalid port\n");
+                return -1;
+            }
+        }
+    }
+    
     return -1;
 }
 
@@ -57,6 +109,9 @@ int main(int argc, char *argv[]) {
     // setup sigactions (ill-advised to use signal for this project, use sigaction with default (0) flags instead)
 
     // parse arguments
+    if (process_args(argc, argv) != 0) {
+        return 1;
+    }
 
     // get username
 
