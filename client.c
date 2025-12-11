@@ -177,17 +177,115 @@ void handle_signal(int signal) {
 }
 
 ssize_t perform_full_read(void *buf, size_t n) {
-    return -1;
+    size_t total = 0;
+    char *p = buf;
+    while (total < n) {
+        ssize_t r = read(settings.socket_fd, p + total, n - total);
+        if (r < 0) {
+            if (errno != EINTR) return -1;
+        }
+        if (r == 0) {
+            // EOF
+            return total;
+        }
+        total += r;
+    }
+    return (ssize_t)total;
 }
 
 void* receive_messages_thread(void* arg) {
-    // while some condition(s) are true
+    // while some condition(s) are true (settings.running == true), successful read, no short reads, message type is not DISCONNECT
         // read message from the server (ensure no short reads)
+    (void)arg;
+    message_t msg;
+    while (settings.running) {
+        ssize_t r = perform_full_read(&msg, sizeof(message_t));
+        if (r < 0) {
+            fprintf(stderr, "Error: read failed: %s\n", strerror(errno));
+            settings.running = false;
+            break;
+        }
+        if (r == 0) {
+            // connection closed by server
+            settings.running = false;
+            break;
+        }
+        if ((size_t)r < sizeof(message_t)) {
+            fprintf(stderr, "Error: short read from server\n");
+            settings.running = false;
+            break;
+        }
+
+        uint32_t type = ntohl(msg.type);
+        uint32_t timestamp = ntohl(msg.timestamp);
+            // double check to ensure null-terminated
+        msg.username[sizeof(msg.username)-1] = '\0';
+        msg.message[sizeof(msg.message)-1] = '\0';
+
         // check the message type
             // for message types, print the message and do highlight parsing (if not quiet)
             // for system types, print the message in gray with username SYSTEM
             // for disconnect types, print the reason in red with username DISCONNECT and exit
             // for anything else, print an error
+        if (type == MSG_MESSAGE_RECV) { // [YYYY-MM-DD HH:MM:SS] username: message
+            time_t t = (time_t)timestamp;
+            struct tm tm_buf;
+            localtime_r(&t, &tm_buf); 
+            char timebuf[64];
+            strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", &tm_buf); // buffer, size, format str, struct tm*
+            printf("[%s] %s: ", timebuf, msg.username); // prints details first
+            if (settings.quiet) { // just print message as is
+                printf("%s\n", msg);
+                fflush(stdout);
+            }
+            else { // print message with mentions highlighted + alert
+                const char *p = msg;
+                size_t username_len = strlen(settings.username);
+                // print characters one by one, checking for '@' followed by the username
+                while (*p) {
+                    if (*p == '@') {
+                        const char *after = p + 1;
+                        if (username_len > 0 && strncmp(after, settings.username, username_len) == 0) {
+                            // ensure mention is exact, accept mention if next char after username is not alnum or end
+                            const char nextchar = after[username_len];
+                            if (nextchar == '\0' || !isalnum((unsigned char)nextchar)) {
+                                // print bell + red + @username + reset
+                                fwrite("\a", 1, 1, stdout);
+                                printf("%s", COLOR_RED);
+                                fwrite(p, 1, 1 + username_len, stdout);
+                                printf("%s", COLOR_RESET);
+                                p = after + username_len;
+                                continue;
+                            }
+                        }
+                    }
+                    // normal char (not '@' or username after '@')
+                    fwrite(p, 1, 1, stdout);
+                    p++;
+                }
+                fwrite("\n", 1, 1, stdout);
+                fflush(stdout);
+            }
+        } 
+        else if (type == MSG_SYSTEM) { // gray [SYSTEM] message
+            printf("%s[SYSTEM] %s%s\n", COLOR_GRAY, msg.message, COLOR_RESET);
+            fflush(stdout);
+        } 
+        else if (type == MSG_DISCONNECT) { // red [DISCONNECT] reason
+            printf("%s[DISCONNECT] %s%s\n", COLOR_RED, msg.message, COLOR_RESET);
+            fflush(stdout);
+            // server will close, settings.running = false and exit thread
+            settings.running = false;
+            // do not send any more data after DISCONNECT
+            close(settings.socket_fd);
+            settings.socket_fd = -1;
+            break;
+        } 
+        else {
+            fprintf(stderr, "Error: received unknown message type %u\n", type);
+        }
+    }
+    return NULL;
 }
 
 int main(int argc, char *argv[]) {
