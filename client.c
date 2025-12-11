@@ -62,7 +62,11 @@ int process_args(int argc, char *argv[]) {
     // default settings
     int port = 8080; 
     settings.quiet = false;
-    
+    char ip_buf[INET_ADDRSTRLEN] = "127.0.0.1";
+    char *domain = NULL;
+
+    bool user_provided_ip = false; // to use to check if user is providing both ip and domain
+
     for (int i = 0; i < argc; i++)
     {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) print_help_and_exit(); // check for help menu
@@ -72,15 +76,69 @@ int process_args(int argc, char *argv[]) {
                 fprintf(stderr, "Error: missing value for --port\n");
                 return -1;
             }
-            port = atoi(argv[++i]);
+            port = atoi(argv[i++]);
             if (port <= 0 || port > 65535) {
                 fprintf(stderr, "Error: invalid port\n");
                 return -1;
             }
         }
+	else if (strcmp(argv[i], "--ip") == 0) { // checks to update ip
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: missing value for --ip\n");
+                return -1;
+            }
+            user_provided_ip = true;
+            strncpy(ip_buf, argv[i++], sizeof(ip_buf)-1);
+            ip_buf[sizeof(ip_buf)-1] = '\0';
+        }
+        else if (strcmp(argv[i], "--domain") == 0) { // checks to update domain
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Error: missing value for --domain\n");
+                return -1;
+            }
+            domain = argv[++i];
+        }
+        else { // all other arguments are invalid
+            fprintf(stderr, "Error: unknown argument %s\n", argv[i]);
+            return -1;
+        }
     }
     
-    return -1;
+    if (domain && strcmp(ip_buf, "127.0.0.1") != 0) {
+    	// if user provided both --ip and --domain, that's an error
+    	if (user_provided_ip) {
+            fprintf(stderr, "Error: --ip and --domain cannot both be specified\n");
+            return -1;
+        }
+    }
+    
+    // fill server sockaddr_in
+    memset(&settings.server, 0, sizeof(settings.server));
+    settings.server.sin_family = AF_INET;
+    settings.server.sin_port = htons((uint16_t)port);
+
+    // either domain or ip is used, checks to see specified one is valid
+    if (domain) { 
+        struct hostent *he = gethostbyname(domain);
+        if (!he) {
+            fprintf(stderr, "Error: DNS resolution failed for domain %s\n", domain);
+            return -1;
+        }
+        // find first IPv4 address
+        if (he->h_addrtype != AF_INET || he->h_length == 0 || he->h_addr_list == NULL || he->h_addr_list[0] == NULL) {
+            fprintf(stderr, "Error: no IPv4 address found for domain %s\n", domain);
+            return -1;
+        }
+        memcpy(&settings.server.sin_addr, he->h_addr_list[0], sizeof(struct in_addr));
+    } 
+    else {
+        if (inet_pton(AF_INET, ip_buf, &settings.server.sin_addr) != 1) {
+            fprintf(stderr, "Error: invalid IP address %s\n", ip_buf);
+            return -1;
+        }
+    }
+    
+    return 0;
 }
 
 int get_username() {
