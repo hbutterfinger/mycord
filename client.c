@@ -142,7 +142,34 @@ int process_args(int argc, char *argv[]) {
 }
 
 int get_username() {
-    return -1;
+    // use whoami to get username
+    FILE *fp = popen("whoami", "r");
+        if (!fp) {
+            fprintf(stderr, "Error: failed to get username\n");
+            return -1;
+        }
+        char buf[128];
+        if (!fgets(buf, sizeof(buf), fp)) {
+            pclose(fp);
+            fprintf(stderr, "Error: failed to get username\n");
+            return -1;
+        }
+    pclose(fp);
+
+    // validate username, making sure settings.username non-empty and all chars printable and alphanumeric
+    if (settings.username[0] == '\0') {
+        fprintf(stderr, "Error: username is empty\n");
+        return -1;
+    }
+    for (size_t i = 0; i < strlen(settings.username); i++) {
+        char c = settings.username[i];
+        if (!isprint((unsigned char)c) || !isalnum((unsigned char)c)) {
+            fprintf(stderr, "Error: invalid username\n");
+            return -1;
+        }
+    }
+    
+    return 0;
 }
 
 void handle_signal(int signal) {
@@ -165,6 +192,11 @@ void* receive_messages_thread(void* arg) {
 
 int main(int argc, char *argv[]) {
     // setup sigactions (ill-advised to use signal for this project, use sigaction with default (0) flags instead)
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
     // parse arguments
     if (process_args(argc, argv) != 0) {
@@ -172,10 +204,20 @@ int main(int argc, char *argv[]) {
     }
 
     // get username
+    if (get_username() != 0) {
+        return 1;
+    }
 
     // create socket
+    settings.socket_fd = -1;
+    settings.socket_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (settings.socket_fd < 0) {
+        fprintf(stderr, "Error: socket failed: %s\n", strerror(errno));
+        return 1;
+    }
 
     // connect to server
+    settings.running = true;
 
     // create and send login message
 
