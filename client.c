@@ -11,6 +11,8 @@
 #include <signal.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <sys/socket.h>
+#include <sys/types.h>
 
 typedef enum MessageType {
     MSG_LOGIN = 0,
@@ -68,7 +70,7 @@ int process_args(int argc, char *argv[]) {
 
     bool user_provided_ip = false; // to use to check if user is providing both ip and domain
 
-    for (int i = 0; i < argc; i++)
+    for (int i = 1; i < argc; ++i)
     {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) print_help_and_exit(); // check for help menu
         else if (strcmp(argv[i], "--quiet") == 0) settings.quiet = true; 
@@ -77,7 +79,7 @@ int process_args(int argc, char *argv[]) {
                 fprintf(stderr, "Error: missing value for --port\n");
                 return -1;
             }
-            port = atoi(argv[i++]);
+            port = atoi(argv[++i]);
             if (port <= 0 || port > 65535) {
                 fprintf(stderr, "Error: invalid port\n");
                 return -1;
@@ -89,7 +91,7 @@ int process_args(int argc, char *argv[]) {
                 return -1;
             }
             user_provided_ip = true;
-            strncpy(ip_buf, argv[i++], sizeof(ip_buf)-1);
+            strncpy(ip_buf, argv[++i], sizeof(ip_buf)-1);
             ip_buf[sizeof(ip_buf)-1] = '\0';
         }
         else if (strcmp(argv[i], "--domain") == 0) { // checks to update domain
@@ -145,17 +147,25 @@ int process_args(int argc, char *argv[]) {
 int get_username() {
     // use whoami to get username
     FILE *fp = popen("whoami", "r");
-        if (!fp) {
-            fprintf(stderr, "Error: failed to get username\n");
-            return -1;
-        }
-        char buf[128];
-        if (!fgets(buf, sizeof(buf), fp)) {
-            pclose(fp);
-            fprintf(stderr, "Error: failed to get username\n");
-            return -1;
-        }
+    if (!fp) {
+        fprintf(stderr, "Error: failed to get username\n");
+        return -1;
+    }
+    char buf[128];
+    if (!fgets(buf, sizeof(buf), fp)) {
+        pclose(fp);
+        fprintf(stderr, "Error: failed to get username\n");
+        return -1;
+    }
     pclose(fp);
+    
+    // remove newline
+    char *nl = strchr(buf, '\n');
+    if (nl) *nl = '\0';
+    size_t len = strlen(buf);
+    if (len >= sizeof(settings.username)) len = sizeof(settings.username)-1;
+    strncpy(settings.username, buf, len);
+    settings.username[len] = '\0';
 
     // validate username, making sure settings.username non-empty and all chars printable and alphanumeric
     if (settings.username[0] == '\0') {
@@ -183,11 +193,12 @@ ssize_t perform_full_read(void *buf, size_t n) {
     while (total < n) {
         ssize_t r = read(settings.socket_fd, p + total, n - total);
         if (r < 0) {
-            if (errno != EINTR) return -1;
+            if (errno == EINTR) continue;
+	    return -1;
         }
         if (r == 0) {
             // EOF
-            return total;
+            return (ssize_t) total;
         }
         total += r;
     }
@@ -236,11 +247,11 @@ void* receive_messages_thread(void* arg) {
             strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", &tm_buf); // buffer, size, format str, struct tm*
             printf("[%s] %s: ", timebuf, msg.username); // prints details first
             if (settings.quiet) { // just print message as is
-                printf("%s\n", msg);
+                printf("%s\n", msg.message);
                 fflush(stdout);
             }
             else { // print message with mentions highlighted + alert
-                const char *p = msg;
+                const char *p = msg.message;
                 size_t username_len = strlen(settings.username);
                 // print characters one by one, checking for '@' followed by the username
                 while (*p) {
@@ -348,7 +359,7 @@ int main(int argc, char *argv[]) {
     settings.socket_fd = -1;
     settings.socket_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (settings.socket_fd < 0) {
-        fprintf(stderr, "Error: socket failed: %s\n", strerror(errno));
+	fprintf(stderr, "Error: socket failed: %s\n", strerror(errno));
         return 1;
     }
 
@@ -381,10 +392,66 @@ int main(int argc, char *argv[]) {
         // read a line from STDIN
         // do some error checking (handle EOF, EINTR, etc.)
         // send message to the server
-    while (settings.running) {
-        
+    char* line = NULL;
+    size_t len = 0; 
+    ssize_t bytes_read; 
+    while (settings.running) { // continues indicate retries, breaks indicate exits
+        errno = 0;
+        bytes_read = getline(&line, &len, stdin);
+        if (bytes_read < 0) {
+            if (feof(stdin)) { // EOF, end loop, send logout, and exit
+                settings.running = false;
+                break;
+            } 
+            else if (errno == EINTR) {
+                continue;
+            } 
+            else {
+                fprintf(stderr, "Error: getline failed\n");
+                settings.running = false;
+                break;
+            }
+        }
+
+        // remove newline if present
+        if (bytes_read > 0 && line[bytes_read - 1] == '\n') {
+            line[bytes_read - 1] = '\0';
+            bytes_read--;
+        }
+
+        // validate that length is 1 to 1023
+        if (bytes_read < 1 || bytes_read > 1023) {
+            fprintf(stderr, "Error: message must be between 1 and 1023 characters\n");
+            continue;
+        }
+        // validate all printable
+        bool ok = true;
+        for (ssize_t i = 0; i < bytes_read; i++) {
+            if (!isprint((unsigned char)line[i])) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) { // send error when any char is non-printable
+            fprintf(stderr, "Error: message contains non-printable characters\n");
+            continue;
+        }
+
+        // send message
+        if (settings.socket_fd >= 0) {
+            if (send_message_send(line) != 0) {
+                settings.running = false; // try to exit gracefully
+                break;
+            }
+        } 
+        else {
+            fprintf(stderr, "Error: not connected to server\n");
+            settings.running = false;
+            break;
+        }
     }
 
+    free(line);
 
     // wait for the thread / clean up
     pthread_join(recv_thread, NULL);
