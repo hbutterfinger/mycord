@@ -41,6 +41,7 @@ static char* COLOR_RED = "\033[31m";
 static char* COLOR_GRAY = "\033[90m";
 static char* COLOR_RESET = "\033[0m";
 static settings_t settings = {0};
+static pthread_t recv_thread;
 
 void print_help_and_exit() {
     printf("usage: ./client [-h] [--port PORT] [--ip IP] [--domain DOMAIN] [--quiet]\n\n");
@@ -173,7 +174,7 @@ int get_username() {
 }
 
 void handle_signal(int signal) {
-    return;
+    settings.running = false;
 }
 
 ssize_t perform_full_read(void *buf, size_t n) {
@@ -288,6 +289,43 @@ void* receive_messages_thread(void* arg) {
     return NULL;
 }
 
+// functions used for outbound message types
+int send_login() {
+    message_t out;
+    memset(&out, 0, sizeof(out));
+    out.type = htonl(MSG_LOGIN); // type
+    strncpy(out.username, settings.username, sizeof(out.username)-1); // username
+    ssize_t w = write(settings.socket_fd, &out, sizeof(out));
+    if (w != sizeof(out)) {
+        fprintf(stderr, "Error: failed to send LOGIN\n");
+        return -1;
+    }
+    return 0;
+}
+
+int send_logout() {
+    if (settings.socket_fd < 0) return 0;
+    message_t out;
+    memset(&out, 0, sizeof(out));
+    out.type = htonl(MSG_LOGOUT); // type
+    ssize_t w = write(settings.socket_fd, &out, sizeof(out)); // still works if socket is closed
+    (void)w;
+    return 0;
+}
+
+int send_message_send(const char *text) {
+    message_t out;
+    memset(&out, 0, sizeof(out));
+    out.type = htonl(MSG_MESSAGE_SEND); // type
+    strncpy(out.message, text, sizeof(out.message)-1); // message
+    ssize_t w = write(settings.socket_fd, &out, sizeof(out));
+    if (w != sizeof(out)) {
+        fprintf(stderr, "Error: failed to send message\n");
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     // setup sigactions (ill-advised to use signal for this project, use sigaction with default (0) flags instead)
     struct sigaction sa;
@@ -316,17 +354,46 @@ int main(int argc, char *argv[]) {
 
     // connect to server
     settings.running = true;
+    if (connect(settings.socket_fd, (struct sockaddr*)&settings.server, sizeof(settings.server)) != 0) {
+        fprintf(stderr, "Error: connect failed: %s\n", strerror(errno));
+        close(settings.socket_fd);
+        settings.socket_fd = -1;
+        return 1;
+    }
 
     // create and send login message
+    if (send_login() != 0) {
+        close(settings.socket_fd);
+        settings.socket_fd = -1;
+        return 1;
+    }
 
     // create and start receive messages thread
+    if (pthread_create(&recv_thread, NULL, receive_messages_thread, NULL) != 0) {
+        fprintf(stderr, "Error: failed to create receive thread\n");
+        send_logout();
+        close(settings.socket_fd);
+        settings.socket_fd = -1;
+        return 1;
+    }
 
     // while some condition(s) are true
         // read a line from STDIN
         // do some error checking (handle EOF, EINTR, etc.)
         // send message to the server
-    
+    while (settings.running) {
+        
+    }
+
+
     // wait for the thread / clean up
+    pthread_join(recv_thread, NULL);
 
     // cleanup and return
+    if (settings.socket_fd >= 0) {
+        send_logout();
+        close(settings.socket_fd); // close socket
+        settings.socket_fd = -1;
+    }
+    return 0;
 }
