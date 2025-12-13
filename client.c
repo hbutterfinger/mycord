@@ -1,3 +1,4 @@
+/* Start of old code / P1 of assignment
 #include <stdbool.h>
 #include <stdio.h>
 #include <arpa/inet.h>
@@ -473,3 +474,596 @@ int main(int argc, char *argv[]) {
     }
     return 0;
 }
+*/ 
+
+// Reimplementation of old code using GenAI
+
+/* client.c - modernized mycord client
+ *
+ * Key features:
+ *  - explicit serialization (no packed structs over-the-wire)
+ *  - getaddrinfo() for hostname resolution (IPv4/IPv6)
+ *  - robust send_all / recv_all loops
+ *  - self-pipe signal handling to safely interrupt poll/getline
+ *  - poll() used to wait on stdin and signal pipe (non-blocking)
+ *  - safer username acquisition (getpwuid/getlogin_r)
+ *  - pthread-based receiver with proper synchronization
+ *
+ * Protocol (wire layout, total 1064 bytes):
+ *  4 bytes type (uint32_t, network byte order)
+ *  4 bytes timestamp (uint32_t, network byte order)
+ *  32 bytes username (NUL-padded)
+ * 1024 bytes message (NUL-padded)
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+#include <string.h>
+#include <time.h>
+#include <errno.h>
+#include <unistd.h>
+#include <pwd.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/poll.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <getopt.h>
+#include <signal.h>
+#include <pthread.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <stdarg.h>
+
+enum MessageType {
+    MSG_LOGIN = 0,
+    MSG_LOGOUT = 1,
+    MSG_MESSAGE_SEND = 2,
+    MSG_MESSAGE_RECV = 10,
+    MSG_DISCONNECT = 12,
+    MSG_SYSTEM = 13
+};
+
+enum {
+    USERNAME_SZ = 32,
+    MESSAGE_SZ  = 1024,
+    MSG_TOTAL   = 4 + 4 + USERNAME_SZ + MESSAGE_SZ
+};
+
+static const char *COLOR_RED   = "\033[31m";
+static const char *COLOR_GRAY  = "\033[90m";
+static const char *COLOR_RESET = "\033[0m";
+
+/* Global settings
+ * We keep a minimal set of globals; all accesses that can race are protected.
+ */
+typedef struct {
+    char username[USERNAME_SZ];
+    atomic_bool running;
+    int sockfd;
+    bool quiet;
+} settings_t;
+
+static settings_t g_settings = {
+    .username = {0},
+    .running = ATOMIC_VAR_INIT(true),
+    .sockfd = -1,
+    .quiet = false
+};
+
+static pthread_t receiver_thread;
+static pthread_mutex_t send_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* self-pipe for signal handling */
+static int sigpipe_fds[2] = {-1, -1};
+
+/* Small logging helpers */
+static void log_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "Error: ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+}
+
+static void log_info(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    printf("\n");
+    va_end(ap);
+}
+
+/* send_all: loop until all bytes are written or error */
+static ssize_t send_all(int fd, const void *buf, size_t len) {
+    size_t total = 0;
+    const uint8_t *p = buf;
+    while (total < len) {
+        ssize_t w = write(fd, p + total, len - total);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return (ssize_t)total;
+        total += (size_t)w;
+    }
+    return (ssize_t)total;
+}
+
+/* recv_all: loop until len bytes read or error/EOF */
+static ssize_t recv_all(int fd, void *buf, size_t len) {
+    size_t total = 0;
+    uint8_t *p = buf;
+    while (total < len) {
+        ssize_t r = read(fd, p + total, len - total);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return (ssize_t)total; /* EOF */
+        total += (size_t)r;
+    }
+    return (ssize_t)total;
+}
+
+/* serialize a message into buffer (must be MSG_TOTAL bytes) */
+static void serialize_message(uint8_t out[MSG_TOTAL],
+                              uint32_t type, uint32_t timestamp,
+                              const char username[USERNAME_SZ],
+                              const char message[MESSAGE_SZ]) {
+    uint32_t ntype = htonl(type);
+    uint32_t nts = htonl(timestamp);
+
+    memcpy(out + 0, &ntype, 4);
+    memcpy(out + 4, &nts, 4);
+    /* username: NUL-padded */
+    memset(out + 8, 0, USERNAME_SZ);
+    if (username) {
+        strncpy((char*)(out + 8), username, USERNAME_SZ - 1);
+    }
+    /* message: NUL-padded */
+    memset(out + 8 + USERNAME_SZ, 0, MESSAGE_SZ);
+    if (message) {
+        strncpy((char*)(out + 8 + USERNAME_SZ), message, MESSAGE_SZ - 1);
+    }
+}
+
+/* deserialize into type/timestamp/username/message buffers (username/message are NUL-terminated) */
+static void deserialize_message(const uint8_t in[MSG_TOTAL],
+                                uint32_t *type, uint32_t *timestamp,
+                                char username[USERNAME_SZ],
+                                char message[MESSAGE_SZ]) {
+    uint32_t ntype, nts;
+    memcpy(&ntype, in + 0, 4);
+    memcpy(&nts, in + 4, 4);
+    *type = ntohl(ntype);
+    *timestamp = ntohl(nts);
+    /* copy username/message ensuring NUL termination */
+    memcpy(username, in + 8, USERNAME_SZ);
+    username[USERNAME_SZ - 1] = '\0';
+    memcpy(message, in + 8 + USERNAME_SZ, MESSAGE_SZ);
+    message[MESSAGE_SZ - 1] = '\0';
+}
+
+/* safely acquire username: prefer getpwuid, fallback to getlogin_r */
+static int obtain_username(char out[USERNAME_SZ]) {
+    struct passwd *pw = getpwuid(geteuid());
+    if (pw && pw->pw_name) {
+        strncpy(out, pw->pw_name, USERNAME_SZ - 1);
+        out[USERNAME_SZ - 1] = '\0';
+    } else {
+        /* fallback */
+        char tmp[128] = {0};
+        if (getlogin_r(tmp, sizeof(tmp) - 1) == 0 && tmp[0] != '\0') {
+            strncpy(out, tmp, USERNAME_SZ - 1);
+            out[USERNAME_SZ - 1] = '\0';
+        } else {
+            log_error("unable to determine username");
+            return -1;
+        }
+    }
+    /* Validate username: allow alnum plus _ - . */
+    size_t len = strlen(out);
+    if (len == 0) {
+        log_error("username empty");
+        return -1;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)out[i];
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.')) {
+            log_error("username contains invalid character: '%c'", out[i]);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* robust send of login */
+static int send_login(void) {
+    uint8_t buf[MSG_TOTAL];
+    uint32_t ts = (uint32_t)time(NULL);
+    serialize_message(buf, MSG_LOGIN, ts, g_settings.username, "");
+    pthread_mutex_lock(&send_lock);
+    ssize_t s = send_all(g_settings.sockfd, buf, MSG_TOTAL);
+    pthread_mutex_unlock(&send_lock);
+    if (s != MSG_TOTAL) {
+        log_error("failed to send LOGIN: %s", (s < 0) ? strerror(errno) : "short write");
+        return -1;
+    }
+    return 0;
+}
+
+static int send_logout(void) {
+    if (g_settings.sockfd < 0) return 0;
+    uint8_t buf[MSG_TOTAL];
+    uint32_t ts = (uint32_t)time(NULL);
+    serialize_message(buf, MSG_LOGOUT, ts, g_settings.username, "");
+    pthread_mutex_lock(&send_lock);
+    (void)send_all(g_settings.sockfd, buf, MSG_TOTAL);
+    pthread_mutex_unlock(&send_lock);
+    return 0;
+}
+
+static int send_message_send(const char *text) {
+    if (!text) return -1;
+    uint8_t buf[MSG_TOTAL];
+    uint32_t ts = (uint32_t)time(NULL);
+    serialize_message(buf, MSG_MESSAGE_SEND, ts, g_settings.username, text);
+    pthread_mutex_lock(&send_lock);
+    ssize_t s = send_all(g_settings.sockfd, buf, MSG_TOTAL);
+    pthread_mutex_unlock(&send_lock);
+    if (s != MSG_TOTAL) {
+        log_error("failed to send MESSAGE: %s", (s < 0) ? strerror(errno) : "short write");
+        return -1;
+    }
+    return 0;
+}
+
+static void wake_main_thread(void) {
+    if (sigpipe_fds[1] != -1) {
+        ssize_t r;
+        do {
+            r = write(sigpipe_fds[1], "x", 1);
+        } while (r < 0 && errno == EINTR);
+    }
+}
+
+/* receive thread: loop, recv MSG_TOTAL bytes, deserialize, print */
+static void *receiver_main(void *arg) {
+    (void)arg;
+    uint8_t buf[MSG_TOTAL];
+    while (atomic_load(&g_settings.running)) {
+        ssize_t r = recv_all(g_settings.sockfd, buf, MSG_TOTAL);
+        if (r < 0) {
+            log_error("socket read failed: %s", strerror(errno));
+            break;
+        }
+        if (r == 0) {
+            /* server closed connection */
+            log_info("server closed connection");
+            break;
+        }
+        if (r != MSG_TOTAL) {
+            log_error("short read from server");
+            break;
+        }
+        uint32_t type, ts;
+        char username[USERNAME_SZ];
+        char message[MESSAGE_SZ];
+        deserialize_message(buf, &type, &ts, username, message);
+
+        if (type == MSG_MESSAGE_RECV) {
+            time_t t = (time_t)ts;
+            struct tm tm_buf;
+            localtime_r(&t, &tm_buf);
+            char timebuf[64];
+            strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S", &tm_buf);
+            printf("[%s] %s: ", timebuf, username);
+            fflush(stdout);
+            if (g_settings.quiet) {
+                printf("%s\n", message);
+            } else {
+                /* highlight @username mentions */
+                const char *p = message;
+                size_t mylen = strlen(g_settings.username);
+                while (*p) {
+                    if (*p == '@') {
+                        const char *after = p + 1;
+                        if (mylen > 0 && strncmp(after, g_settings.username, mylen) == 0) {
+                            /* ensure boundary after username */
+                            char nextc = after[mylen];
+                            if (nextc == '\0' || !isalnum((unsigned char)nextc)) {
+                                /* beep and color */
+                                putchar('\a');
+                                fputs(COLOR_RED, stdout);
+                                fwrite(p, 1, 1 + mylen, stdout);
+                                fputs(COLOR_RESET, stdout);
+                                p = after + mylen;
+                                continue;
+                            }
+                        }
+                    }
+                    putchar(*p++);
+                }
+                putchar('\n');
+            }
+            fflush(stdout);
+        } else if (type == MSG_SYSTEM) {
+            printf("%s[SYSTEM] %s%s\n", COLOR_GRAY, message, COLOR_RESET);
+            fflush(stdout);
+        } else if (type == MSG_DISCONNECT) {
+            printf("%s[DISCONNECT] %s%s\n", COLOR_RED, message, COLOR_RESET);
+            fflush(stdout);
+            /* server asked us to disconnect */
+            atomic_store(&g_settings.running, false);
+            /* wake main thread by shutting down socket (main polls on pipe/stdin, will see running==false) */
+	    wake_main_thread();
+	    shutdown(g_settings.sockfd, SHUT_RDWR);
+            break;
+        } else {
+            log_error("received unknown message type %u", type);
+        }
+    }
+    /* ensure main sees running==false */
+    atomic_store(&g_settings.running, false);
+    return NULL;
+}
+
+/* signal handler: safe operations only (write to pipe) */
+static void handle_signal(int signo) {
+    (void)signo;
+    /* write single byte to pipe to notify main thread */
+    if (sigpipe_fds[1] != -1) {
+        ssize_t r;
+        do { r = write(sigpipe_fds[1], "x", 1); } while (r < 0 && errno == EINTR);
+    }
+}
+
+/* parse CLI using getopt_long */
+static void print_usage(FILE *f, const char *prog) {
+    fprintf(f,
+        "usage: %s [--help] [--ip IP | --domain DOMAIN] [--port PORT] [--quiet]\n"
+        "  --help          show this help message and exit\n"
+        "  --ip IP         ip address to connect to (mutually exclusive with --domain)\n"
+        "  --domain NAME   domain name to resolve and connect to\n"
+        "  --port PORT     destination port (default 8080)\n"
+        "  --quiet         suppress mention alerts\n",
+        prog);
+}
+
+/* resolve & connect: returns connected socket or -1 */
+static int resolve_and_connect(const char *ip_or_domain, const char *domain, const char *portstr) {
+    struct addrinfo hints = {0}, *res = NULL, *rp;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+
+    int gai_err;
+    if (domain) {
+        gai_err = getaddrinfo(domain, portstr, &hints, &res);
+    } else {
+        gai_err = getaddrinfo(ip_or_domain, portstr, &hints, &res);
+    }
+    if (gai_err != 0) {
+        log_error("getaddrinfo failed: %s", gai_strerror(gai_err));
+        return -1;
+    }
+
+    int sfd = -1;
+    for (rp = res; rp != NULL; rp = rp->ai_next) {
+        sfd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (sfd == -1) continue;
+        if (connect(sfd, rp->ai_addr, rp->ai_addrlen) == 0) {
+            /* connected */
+            break;
+        }
+        close(sfd);
+        sfd = -1;
+    }
+    freeaddrinfo(res);
+    if (sfd == -1) {
+        log_error("failed to connect to host");
+        return -1;
+    }
+    return sfd;
+}
+
+int main(int argc, char *argv[]) {
+    const char *prog = argv[0];
+    const char *ip = NULL;
+    const char *domain = NULL;
+    uint16_t port = 8080;
+    g_settings.quiet = false;
+
+    static struct option long_opts[] = {
+        {"help",   no_argument,       0, 'h'},
+        {"ip",     required_argument, 0, 'i'},
+        {"domain", required_argument, 0, 'd'},
+        {"port",   required_argument, 0, 'p'},
+        {"quiet",  no_argument,       0, 'q'},
+        {0,0,0,0}
+    };
+
+    int opt;
+    while ((opt = getopt_long(argc, argv, "hi:d:p:q", long_opts, NULL)) != -1) {
+        switch (opt) {
+            case 'h': print_usage(stdout, prog); return 0;
+            case 'i': ip = optarg; break;
+            case 'd': domain = optarg; break;
+            case 'p': {
+                long v = strtol(optarg, NULL, 10);
+                if (v <= 0 || v > 65535) { log_error("invalid port: %s", optarg); return 1; }
+                port = (uint16_t)v;
+                break;
+            }
+            case 'q': g_settings.quiet = true; break;
+            default:
+                print_usage(stderr, prog);
+                return 1;
+        }
+    }
+    if (ip && domain) {
+        log_error("--ip and --domain are mutually exclusive");
+        return 1;
+    }
+
+    /* obtain username */
+    if (obtain_username(g_settings.username) != 0) return 1;
+
+    /* create self-pipe for signal handling */
+    if (pipe(sigpipe_fds) != 0) {
+        log_error("pipe() failed: %s", strerror(errno));
+        return 1;
+    }
+    /* set read end non-blocking so poll behaves well */
+    int flags = fcntl(sigpipe_fds[0], F_GETFL, 0);
+    fcntl(sigpipe_fds[0], F_SETFL, flags | O_NONBLOCK);
+
+    /* install signal handlers: handle SIGINT and SIGTERM */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    /* block signals in child threads (will inherit mask) -- we don't want receiver thread to handle signals */
+    sigset_t blockset;
+    sigemptyset(&blockset);
+    sigaddset(&blockset, SIGINT);
+    sigaddset(&blockset, SIGTERM);
+    /* We will set this mask for threads we create by blocking in main before spawn; but main will handle signals through pipe. */
+    pthread_sigmask(SIG_BLOCK, &blockset, NULL);
+
+    /* connect */
+    char portstr[8];
+    snprintf(portstr, sizeof(portstr), "%u", (unsigned)port);
+    int sfd = resolve_and_connect(ip, domain, portstr);
+    if (sfd < 0) {
+        close(sigpipe_fds[0]); close(sigpipe_fds[1]);
+        return 1;
+    }
+    g_settings.sockfd = sfd;
+
+    /* send login */
+    if (send_login() != 0) {
+        close(g_settings.sockfd);
+        close(sigpipe_fds[0]); close(sigpipe_fds[1]);
+        return 1;
+    }
+
+    /* start receiver thread (which will not receive signals) */
+    if (pthread_create(&receiver_thread, NULL, receiver_main, NULL) != 0) {
+        log_error("failed to create receiver thread");
+        send_logout();
+        close(g_settings.sockfd);
+        close(sigpipe_fds[0]); close(sigpipe_fds[1]);
+        return 1;
+    }
+
+    /* unblock signals in main so they invoke the handler that writes the pipe */
+    pthread_sigmask(SIG_UNBLOCK, &blockset, NULL);
+
+    /* Main loop: poll on STDIN and the self-pipe read end. Use poll to avoid blocking indefinitely on getline() when shutting down. */
+    struct pollfd pfds[2];
+    pfds[0].fd = STDIN_FILENO;
+    pfds[0].events = POLLIN;
+    pfds[1].fd = sigpipe_fds[0];
+    pfds[1].events = POLLIN;
+
+    /* We'll read input line-by-line using getline() but only when poll reports data on stdin. */
+    char *line = NULL;
+    size_t linecap = 0;
+    ssize_t nread;
+
+    /* Repeatedly poll until running becomes false */
+    while (atomic_load(&g_settings.running)) {
+        int rv = poll(pfds, 2, -1);
+        if (rv < 0) {
+            if (errno == EINTR) continue;
+            log_error("poll failed: %s", strerror(errno));
+            break;
+        }
+        /* check signal pipe first */
+        if (pfds[1].revents & POLLIN) {
+            /* drain pipe */
+            char drain[64];
+            while (read(sigpipe_fds[0], drain, sizeof(drain)) > 0) {}
+            /* main thread should initiate shutdown */
+            atomic_store(&g_settings.running, false);
+            break;
+        }
+        if (pfds[0].revents & POLLIN) {
+            /* read a line safely */
+            errno = 0;
+            nread = getline(&line, &linecap, stdin);
+            if (nread < 0) {
+                if (feof(stdin)) {
+                    atomic_store(&g_settings.running, false);
+                    break;
+                }
+                if (errno == EINTR) continue;
+                log_error("getline failed: %s", strerror(errno));
+                atomic_store(&g_settings.running, false);
+                break;
+            }
+            /* trim newline */
+            if (nread > 0 && line[nread - 1] == '\n') {
+                line[nread - 1] = '\0';
+                --nread;
+            }
+            /* validate length */
+            if (nread < 1 || nread > MESSAGE_SZ - 1) {
+                log_error("message must be between 1 and %d characters", MESSAGE_SZ - 1);
+                continue;
+            }
+            /* validate printable */
+            bool ok = true;
+            for (ssize_t i = 0; i < nread; ++i) {
+                if (!isprint((unsigned char)line[i])) { ok = false; break; }
+            }
+            if (!ok) { log_error("message contains non-printable characters"); continue; }
+
+            /* send */
+            if (g_settings.sockfd >= 0) {
+                if (send_message_send(line) != 0) {
+                    atomic_store(&g_settings.running, false);
+                    break;
+                }
+            } else {
+                log_error("not connected");
+                atomic_store(&g_settings.running, false);
+                break;
+            }
+        }
+    }
+
+    free(line);
+
+    /* shutdown socket to wake receiver if blocked */
+    if (g_settings.sockfd >= 0) {
+        shutdown(g_settings.sockfd, SHUT_RDWR);
+    }
+
+    /* join receiver thread */
+    pthread_join(receiver_thread, NULL);
+
+    /* send logout and close */
+    if (g_settings.sockfd >= 0) {
+        send_logout();
+        close(g_settings.sockfd);
+        g_settings.sockfd = -1;
+    }
+
+    /* cleanup pipe fds */
+    if (sigpipe_fds[0] != -1) close(sigpipe_fds[0]);
+    if (sigpipe_fds[1] != -1) close(sigpipe_fds[1]);
+
+    return 0;
+}
+
