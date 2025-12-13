@@ -44,6 +44,7 @@ static char* COLOR_GRAY = "\033[90m";
 static char* COLOR_RESET = "\033[0m";
 static settings_t settings = {0};
 static pthread_t recv_thread;
+static pthread_t main_thread;
 
 void print_help_and_exit() {
     printf("usage: ./client [-h] [--port PORT] [--ip IP] [--domain DOMAIN] [--quiet]\n\n");
@@ -185,6 +186,8 @@ int get_username() {
 
 void handle_signal(int signal) {
     settings.running = false;
+    shutdown(settings.socket_fd, SHUT_RDWR);
+    fclose(stdin);
 }
 
 ssize_t perform_full_read(void *buf, size_t n) {
@@ -215,16 +218,19 @@ void* receive_messages_thread(void* arg) {
         if (r < 0) {
             fprintf(stderr, "Error: read failed: %s\n", strerror(errno));
             settings.running = false;
+	    shutdown(settings.socket_fd, SHUT_RDWR);
             break;
         }
         if (r == 0) {
             // connection closed by server
             settings.running = false;
+	    shutdown(settings.socket_fd, SHUT_RDWR);
             break;
         }
         if ((size_t)r < sizeof(message_t)) {
             fprintf(stderr, "Error: short read from server\n");
             settings.running = false;
+	    shutdown(settings.socket_fd, SHUT_RDWR);
             break;
         }
 
@@ -286,11 +292,10 @@ void* receive_messages_thread(void* arg) {
         else if (type == MSG_DISCONNECT) { // red [DISCONNECT] reason
             printf("%s[DISCONNECT] %s%s\n", COLOR_RED, msg.message, COLOR_RESET);
             fflush(stdout);
-            // server will close, settings.running = false and exit thread
+            // server will close, settings.running = false
             settings.running = false;
-            // do not send any more data after DISCONNECT
-            close(settings.socket_fd);
-            settings.socket_fd = -1;
+            pthread_kill(main_thread, SIGINT); // killing main thread allows DISCONNECT to be received without hanging, currently cannot find a more elegant way to fix this without changing everything
+	    shutdown(settings.socket_fd, SHUT_RDWR);
             break;
         } 
         else {
@@ -379,6 +384,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    main_thread = pthread_self();
     // create and start receive messages thread
     if (pthread_create(&recv_thread, NULL, receive_messages_thread, NULL) != 0) {
         fprintf(stderr, "Error: failed to create receive thread\n");
@@ -397,10 +403,12 @@ int main(int argc, char *argv[]) {
     ssize_t bytes_read; 
     while (settings.running) { // continues indicate retries, breaks indicate exits
         errno = 0;
-        bytes_read = getline(&line, &len, stdin);
-        if (bytes_read < 0) {
+	bytes_read = getline(&line, &len, stdin);
+	if (!settings.running) break; // should handle hanging program
+	if (bytes_read <= 0) {
             if (feof(stdin)) { // EOF, end loop, send logout, and exit
-                settings.running = false;
+		settings.running = false;
+		shutdown(settings.socket_fd, SHUT_RDWR);
                 break;
             } 
             else if (errno == EINTR) {
@@ -409,6 +417,7 @@ int main(int argc, char *argv[]) {
             else {
                 fprintf(stderr, "Error: getline failed\n");
                 settings.running = false;
+		shutdown(settings.socket_fd, SHUT_RDWR);
                 break;
             }
         }
